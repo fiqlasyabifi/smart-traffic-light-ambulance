@@ -20,8 +20,28 @@ data class VirtualGpsCoordinate(
     val longitude: Double
 )
 
+/** Kecepatan target ambulans pada simulasi: tetap 40 km/jam. */
+const val AMBULANCE_TARGET_SPEED_KMH = 40.0
+
+/** 40 / 3,6 = 11,111... m/dtk. */
+const val AMBULANCE_TARGET_SPEED_MPS = AMBULANCE_TARGET_SPEED_KMH / 3.6
+
+/** Jarak antar checkpoint pencatatan waktu. */
+const val CHECKPOINT_INTERVAL_METERS = 5.0
+
+/** Waktu ideal per checkpoint 5 m pada 40 km/jam = 0,45 detik. */
+const val IDEAL_CHECKPOINT_SECONDS =
+    CHECKPOINT_INTERVAL_METERS / AMBULANCE_TARGET_SPEED_MPS
+
 /**
  * Status posisi ambulans pada satu waktu simulasi.
+ *
+ * Satuan:
+ * - elapsedSeconds   : waktu berjalan total (bergerak + menunggu), detik
+ * - movingSeconds    : waktu saat ambulans benar-benar bergerak, detik
+ * - waitingSeconds   : waktu saat ambulans berhenti/menunggu, detik
+ * - speedMetersPerSecond       : kecepatan AKTUAL saat ini (0 saat menunggu)
+ * - targetSpeedMetersPerSecond : kecepatan TARGET (tetap 40 km/jam)
  */
 data class VirtualGpsState(
     val latitude: Double,
@@ -31,24 +51,24 @@ data class VirtualGpsState(
     val elapsedSeconds: Double,
     val progress: Double,
     val speedMetersPerSecond: Double,
-    val status: String
-)
+    val status: String,
+    val movingSeconds: Double = elapsedSeconds,
+    val waitingSeconds: Double = 0.0,
+    val targetSpeedMetersPerSecond: Double = AMBULANCE_TARGET_SPEED_MPS
+) {
+    val speedKmh: Double get() = speedMetersPerSecond * 3.6
+    val targetSpeedKmh: Double get() = targetSpeedMetersPerSecond * 3.6
+}
 
 /**
- * Mesin simulasi GPS virtual.
+ * Mesin simulasi GPS virtual dengan kecepatan KONSTAN 40 km/jam.
  *
- * Tidak menggunakan GPS fisik HP.
- * Posisi dihitung dari koordinat jalur yang diberikan.
- *
- * Mendukung:
- * - Jalur lurus.
- * - Jalur dengan beberapa titik belokan.
- * - Durasi simulasi.
- * - Perhitungan jarak tersisa.
+ * Posisi dihitung dari WAKTU BERGERAK (movingMillis), bukan dari
+ * waktu kalender. Waktu menunggu tidak menggeser posisi.
+ * Durasi ideal = jarak / (40 / 3,6).
  */
 class VirtualGpsSimulator private constructor(
-    private val route: List<VirtualGpsCoordinate>,
-    val durationSeconds: Int
+    private val route: List<VirtualGpsCoordinate>
 ) {
 
     private val geometry = RouteGeometry(route)
@@ -56,83 +76,77 @@ class VirtualGpsSimulator private constructor(
     val initialDistanceMeters: Double
         get() = geometry.totalDistanceMeters
 
+    /** Kecepatan target tetap: 11,111... m/dtk. */
     val speedMetersPerSecond: Double
-        get() = initialDistanceMeters / durationSeconds
+        get() = AMBULANCE_TARGET_SPEED_MPS
 
-    init {
-        require(durationSeconds > 0) {
-            "Durasi simulasi harus lebih dari nol."
-        }
-
-        require(geometry.totalDistanceMeters > 0.0) {
-            "Panjang jalur harus lebih dari nol."
-        }
-    }
+    /** Durasi ideal tanpa berhenti: jarak / kecepatan. */
+    val idealDurationSeconds: Double
+        get() = initialDistanceMeters / AMBULANCE_TARGET_SPEED_MPS
 
     /**
-     * Menghitung posisi ambulans berdasarkan waktu yang berjalan.
-     *
-     * elapsedMillis berasal dari waktu monotonic,
-     * bukan jam kalender perangkat.
+     * @param movingMillis  total waktu bergerak (monotonic)
+     * @param waitingMillis total waktu menunggu (monotonic)
+     * @param isWaiting     true bila saat ini berhenti/menunggu
      */
-    fun positionAt(elapsedMillis: Long): VirtualGpsState {
+    fun positionAt(
+        movingMillis: Long,
+        waitingMillis: Long = 0L,
+        isWaiting: Boolean = false
+    ): VirtualGpsState {
 
-        val totalDurationMillis = durationSeconds * 1000L
+        val movingSeconds = (movingMillis.coerceAtLeast(0L)) / 1000.0
+        val waitingSeconds = (waitingMillis.coerceAtLeast(0L)) / 1000.0
 
-        val safeElapsedMillis = elapsedMillis.coerceIn(
-            0L,
-            totalDurationMillis
-        )
+        val total = geometry.totalDistanceMeters
 
-        val progress = (
-                safeElapsedMillis.toDouble() /
-                        totalDurationMillis.toDouble()
-                ).coerceIn(0.0, 1.0)
+        val distanceTravelled = (
+                movingSeconds * AMBULANCE_TARGET_SPEED_MPS
+                ).coerceIn(0.0, total)
 
-        val elapsedSeconds = safeElapsedMillis / 1000.0
+        val arrived = distanceTravelled >= total - 1e-9
+        val distanceRemaining = (total - distanceTravelled).coerceAtLeast(0.0)
+        val progress = (distanceTravelled / total).coerceIn(0.0, 1.0)
 
-        val distanceTravelled =
-            geometry.totalDistanceMeters * progress
+        val coordinate = geometry.coordinateAtDistance(distanceTravelled)
 
-        val distanceRemaining =
-            (geometry.totalDistanceMeters - distanceTravelled)
-                .coerceAtLeast(0.0)
-
-        val currentCoordinate =
-            geometry.coordinateAtDistance(distanceTravelled)
+        val status = when {
+            arrived -> "ARRIVED"
+            isWaiting -> "WAITING"
+            movingMillis <= 0L && waitingMillis <= 0L -> "STARTED"
+            else -> "MOVING"
+        }
 
         return VirtualGpsState(
-            latitude = currentCoordinate.latitude,
-            longitude = currentCoordinate.longitude,
+            latitude = coordinate.latitude,
+            longitude = coordinate.longitude,
             distanceTravelledMeters = distanceTravelled,
             distanceRemainingMeters = distanceRemaining,
-            elapsedSeconds = elapsedSeconds,
+            elapsedSeconds = movingSeconds + waitingSeconds,
             progress = progress,
-            speedMetersPerSecond = speedMetersPerSecond,
-            status = if (progress >= 1.0) {
-                "ARRIVED"
-            } else {
-                "MOVING"
-            }
+            speedMetersPerSecond =
+                if (arrived || isWaiting) 0.0 else AMBULANCE_TARGET_SPEED_MPS,
+            status = status,
+            movingSeconds = movingSeconds,
+            waitingSeconds = waitingSeconds,
+            targetSpeedMetersPerSecond = AMBULANCE_TARGET_SPEED_MPS
         )
     }
+
+    /** Waktu bergerak (ms) agar ambulans tepat tiba. */
+    val arrivalMovingMillis: Long
+        get() = Math.ceil(idealDurationSeconds * 1000.0).toLong()
 
     companion object {
 
         /**
          * Membuat simulasi dari TL yang dipilih.
-         *
-         * Untuk tahap awal, posisi tujuan menggunakan
-         * approach_reference_points dari Firebase.
-         *
-         * Titik awal dihitung berdasarkan arah pendekatan
-         * dan jarak awal yang dipilih pengguna.
+         * Durasi TIDAK lagi menjadi input: ditentukan oleh jarak pada 40 km/jam.
          */
         fun forTrafficLight(
             config: TrafficMapConfig,
             trafficLightId: String,
-            initialDistanceMeters: Double,
-            durationSeconds: Int
+            initialDistanceMeters: Double
         ): VirtualGpsSimulator {
 
             require(initialDistanceMeters > 0.0) {
@@ -143,25 +157,19 @@ class VirtualGpsSimulator private constructor(
                 "Jarak awal tidak valid."
             }
 
-            require(durationSeconds > 0) {
-                "Durasi harus lebih dari nol."
-            }
-
-            val trafficLight = config.trafficLights[
-                trafficLightId
-            ] ?: throw IllegalArgumentException(
-                "Traffic light $trafficLightId tidak ditemukan."
-            )
+            val trafficLight = config.trafficLights[trafficLightId]
+                ?: throw IllegalArgumentException(
+                    "Traffic light $trafficLightId tidak ditemukan."
+                )
 
             require(trafficLight.enabled) {
                 "Traffic light $trafficLightId tidak aktif."
             }
 
-            val target = config.approachReferencePoints[
-                trafficLight.approach
-            ] ?: throw IllegalArgumentException(
-                "Titik pendekatan ${trafficLight.approach} tidak ditemukan."
-            )
+            val target = config.approachReferencePoints[trafficLight.approach]
+                ?: throw IllegalArgumentException(
+                    "Titik pendekatan ${trafficLight.approach} tidak ditemukan."
+                )
 
             val destination = VirtualGpsCoordinate(
                 latitude = target.latitude,
@@ -174,32 +182,13 @@ class VirtualGpsSimulator private constructor(
                 distanceMeters = initialDistanceMeters
             )
 
-            return VirtualGpsSimulator(
-                route = listOf(
-                    startingPoint,
-                    destination
-                ),
-                durationSeconds = durationSeconds
-            )
+            return VirtualGpsSimulator(listOf(startingPoint, destination))
         }
 
-        /**
-         * Membuat simulasi dari jalur yang memiliki
-         * beberapa titik koordinat, termasuk belokan.
-         *
-         * Urutan titik harus dimulai dari posisi awal
-         * ambulans dan berakhir di titik tujuan.
-         */
+        /** Simulasi dari jalur polyline (urutan: awal -> tujuan). */
         fun fromRoute(
-            routePoints: List<VirtualGpsCoordinate>,
-            durationSeconds: Int
-        ): VirtualGpsSimulator {
-
-            return VirtualGpsSimulator(
-                route = routePoints,
-                durationSeconds = durationSeconds
-            )
-        }
+            routePoints: List<VirtualGpsCoordinate>
+        ): VirtualGpsSimulator = VirtualGpsSimulator(routePoints)
 
         /**
          * Menghitung posisi awal ambulans di luar

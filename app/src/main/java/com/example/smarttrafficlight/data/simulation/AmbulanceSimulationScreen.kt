@@ -1,1089 +1,751 @@
 package com.example.smarttrafficlight.feature.simulation
 
 import android.os.SystemClock
-
-import androidx.compose.foundation.Canvas
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-
+import com.example.smarttrafficlight.data.firebase.AmbulanceAccount
 import com.example.smarttrafficlight.data.firebase.AmbulanceSimulationRepository
+import com.example.smarttrafficlight.data.firebase.SessionIdentity
 import com.example.smarttrafficlight.data.firebase.TrafficMapConfig
+import com.example.smarttrafficlight.data.simulation.AMBULANCE_TARGET_SPEED_KMH
+import com.example.smarttrafficlight.data.simulation.Checkpoint
+import com.example.smarttrafficlight.data.simulation.CheckpointTracker
+import com.example.smarttrafficlight.data.simulation.IDEAL_CHECKPOINT_SECONDS
 import com.example.smarttrafficlight.data.simulation.VirtualGpsSimulator
 import com.example.smarttrafficlight.data.simulation.VirtualGpsState
+import com.example.smarttrafficlight.data.simulation.approachDirectionLabel
+import com.example.smarttrafficlight.feature.setup.PatientType
 import com.example.smarttrafficlight.feature.setup.SimulationSetup
-
+import com.example.smarttrafficlight.ui.design.AppColors
+import com.example.smarttrafficlight.ui.design.ChipTone
+import com.example.smarttrafficlight.ui.design.DesignCard
+import com.example.smarttrafficlight.ui.design.InfoRow
+import com.example.smarttrafficlight.ui.design.PrimaryPillButton
+import com.example.smarttrafficlight.ui.design.SecondaryPillButton
+import com.example.smarttrafficlight.ui.design.StatusChip
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
-
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
-
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+private val ID_LOCALE: Locale = Locale.forLanguageTag("id-ID")
 
-private val RedPrimary = Color(0xFFD52B3A)
-private val BackgroundLight = Color(0xFFF6F6F7)
-private val TextPrimary = Color(0xFF191B1F)
-private val TextSecondary = Color(0xFF686D76)
-private val SuccessGreen = Color(0xFF138052)
-private val BorderLight = Color(0xFFE5E6E9)
+private const val TICK_MILLIS = 100L
+private const val FIREBASE_TIMEOUT_MILLIS = 10_000L
+private const val RETRY_INTERVAL_MILLIS = 3_000L
 
-private enum class FinishAction {
-    SUMMARY,
-    CANCEL
+private enum class FinishAction { SUMMARY, CANCEL }
+
+private enum class SendStatus { SENDING, SENT, FAILED }
+
+private data class CheckpointRow(
+    val checkpoint: Checkpoint,
+    val status: SendStatus
+)
+
+/** Jam simulasi: memisahkan waktu BERGERAK dan waktu MENUNGGU (monotonic). */
+private class SimClock {
+    var lastRealtime: Long = 0L
+    var movingMs: Long = 0L
+    var waitingMs: Long = 0L
+    var isWaiting: Boolean = false
+
+    fun advance(now: Long, maxMovingMs: Long) {
+        val dt = (now - lastRealtime).coerceAtLeast(0L)
+        lastRealtime = now
+        if (isWaiting) {
+            waitingMs += dt
+        } else {
+            movingMs = (movingMs + dt).coerceAtMost(maxMovingMs)
+        }
+    }
 }
 
+/** Penampung non-UI untuk callback/penutupan sesi. */
+private class SessionHolder {
+    var sessionOpen: Boolean = false
+    var lastState: VirtualGpsState? = null
+    var positionInFlight: Boolean = false
+    val clock = SimClock()
+}
 
 // =====================================================
 // AMBULANCE SIMULATION SCREEN
 // =====================================================
-
 @Composable
 fun AmbulanceSimulationScreen(
     config: TrafficMapConfig,
     setup: SimulationSetup,
+    account: AmbulanceAccount,
     onBack: () -> Unit,
     summaryContext: SimulationSummaryData? = null,
     onSimulationFinished: (SimulationSummaryData) -> Unit = {}
 ) {
+    val repository = remember { AmbulanceSimulationRepository() }
+    val scope = rememberCoroutineScope()
+    val holder = remember { SessionHolder() }
 
-    val repository = remember {
-        AmbulanceSimulationRepository()
+    val trafficLightConfig = config.trafficLights[setup.trafficLight]
+    val directionLabel = approachDirectionLabel(trafficLightConfig?.approach)
+
+    val identity = remember(account, trafficLightConfig) {
+        SessionIdentity(
+            account = account,
+            approachDirection = directionLabel,
+            controllerGroup = trafficLightConfig?.group ?: ""
+        )
     }
 
-    val scope = rememberCoroutineScope()
-
-    // =================================================
-    // MEMBUAT VIRTUAL GPS
-    // =================================================
-
-    val simulatorResult = remember(config, setup) {
-
+    // Kecepatan tetap 40 km/jam: durasi ditentukan oleh jarak, bukan input.
+    val simulatorResult = remember(config, setup.trafficLight, setup.initialDistance) {
         runCatching {
-
             VirtualGpsSimulator.forTrafficLight(
-
                 config = config,
-
                 trafficLightId = setup.trafficLight,
-
-                initialDistanceMeters =
-                    setup.initialDistance.toDouble(),
-
-                durationSeconds =
-                    setup.durationSeconds
+                initialDistanceMeters = setup.initialDistance.toDouble()
             )
         }
     }
-
     val simulator = simulatorResult.getOrNull()
 
-    val intervalMillis = (
-            setup.markerIntervalSeconds * 1000
-            ).toLong().coerceAtLeast(100L)
-
-    // =================================================
-    // STATE SIMULASI
-    // =================================================
-
-    var isRunning by remember(simulator) {
-        mutableStateOf(false)
+    val tracker = remember(simulator) {
+        simulator?.let { CheckpointTracker(it.initialDistanceMeters) }
     }
 
-    var isStarting by remember(simulator) {
-        mutableStateOf(false)
-    }
+    val intervalMillis = (setup.markerIntervalSeconds * 1000)
+        .toLong().coerceAtLeast(TICK_MILLIS)
 
-    var isFinishing by remember(simulator) {
-        mutableStateOf(false)
-    }
-
-    var hasStarted by remember(simulator) {
-        mutableStateOf(false)
-    }
-
+    // ---------------- STATE ----------------
+    var isRunning by remember(simulator) { mutableStateOf(false) }
+    var isStarting by remember(simulator) { mutableStateOf(false) }
+    var isFinishing by remember(simulator) { mutableStateOf(false) }
+    var hasStarted by remember(simulator) { mutableStateOf(false) }
+    var isWaiting by remember(simulator) { mutableStateOf(false) }
     var gpsState by remember(simulator) {
-        mutableStateOf(
-            simulator?.positionAt(0L)
-        )
+        mutableStateOf(simulator?.positionAt(0L))
     }
-
-    var simulationStartedAt by remember(simulator) {
-        mutableStateOf<Long?>(null)
+    var syncMessage by remember(simulator) {
+        mutableStateOf("Belum ada sesi yang dikirim.")
     }
-
-    var firebaseMessage by remember(simulator) {
-        mutableStateOf(
-            "Belum ada sesi yang dikirim."
-        )
-    }
-
-    // State ketika penyimpanan akhir gagal.
-    // Data tetap disimpan agar dapat dicoba kembali.
-
+    var syncOk by remember(simulator) { mutableStateOf<Boolean?>(null) }
     var pendingFinalState by remember(simulator) {
         mutableStateOf<VirtualGpsState?>(null)
     }
-
     var pendingFinishAction by remember(simulator) {
         mutableStateOf<FinishAction?>(null)
     }
+    var showReplaceDialog by remember(simulator) { mutableStateOf(false) }
+    var showCancelDialog by remember(simulator) { mutableStateOf(false) }
+    val checkpointRows = remember(simulator) { mutableStateListOf<CheckpointRow>() }
 
-    // =================================================
-    // PEMBENTUK DATA RINGKASAN
-    // =================================================
+    // ---------------- CHECKPOINT ----------------
+    fun sendCheckpoint(row: CheckpointRow) {
+        val index = row.checkpoint.index - 1
+        repository.writeCheckpoint(
+            checkpoint = row.checkpoint,
+            identity = identity,
+            patientType = setup.patientType.firebaseValue
+        ) { success, _ ->
+            if (index in checkpointRows.indices) {
+                checkpointRows[index] = checkpointRows[index].copy(
+                    status = if (success) SendStatus.SENT else SendStatus.FAILED
+                )
+            }
+        }
+    }
 
-    fun createSummary(
-        finalState: VirtualGpsState
-    ): SimulationSummaryData {
+    fun emitCheckpoints(list: List<Checkpoint>) {
+        list.forEach { cp ->
+            val row = CheckpointRow(cp, SendStatus.SENDING)
+            checkpointRows.add(row)
+            sendCheckpoint(row)
+        }
+    }
 
-        val base = summaryContext
-            ?: SimulationSummaryData(
+    fun retryFailedCheckpoints() {
+        checkpointRows.indices.forEach { i ->
+            val row = checkpointRows[i]
+            if (row.status == SendStatus.FAILED) {
+                val sending = row.copy(status = SendStatus.SENDING)
+                checkpointRows[i] = sending
+                sendCheckpoint(sending)
+            }
+        }
+    }
 
-                trafficLight = setup.trafficLight,
-
-                trafficGroup = setup.trafficGroup,
-
-                initialSignal = "—",
-
-                sourceLabel = "Tidak dilakukan",
-
-                vehicleCount = null,
-
-                densityLabel = null,
-
-                initialDistanceMeters =
-                    setup.initialDistance,
-
-                targetDurationSeconds =
-                    setup.durationSeconds,
-
-                actualDurationSeconds = 0.0
-            )
-
+    // ---------------- RINGKASAN ----------------
+    fun createSummary(finalState: VirtualGpsState): SimulationSummaryData {
+        val base = summaryContext ?: SimulationSummaryData(
+            trafficLight = setup.trafficLight,
+            trafficGroup = setup.trafficGroup,
+            initialSignal = "—",
+            sourceLabel = "Tidak dilakukan",
+            vehicleCount = null,
+            densityLabel = null,
+            initialDistanceMeters = setup.initialDistance,
+            targetDurationSeconds = setup.durationSeconds,
+            actualDurationSeconds = 0.0
+        )
         return base.copy(
-
-            actualDurationSeconds =
-                finalState.elapsedSeconds,
-
-            completedAtMillis =
-                System.currentTimeMillis()
+            actualDurationSeconds = finalState.elapsedSeconds,
+            completedAtMillis = System.currentTimeMillis(),
+            ambulanceName = account.ambulanceName,
+            patientType = setup.patientType.label,
+            approachDirection = directionLabel,
+            waitingSeconds = finalState.waitingSeconds,
+            checkpointCount = checkpointRows.size
         )
     }
 
-    // =================================================
-    // SIMPAN STATUS AKHIR FIREBASE
-    // =================================================
-
+    // ---------------- SIMPAN STATUS AKHIR ----------------
     suspend fun persistPendingFinish() {
-
         val finalState = pendingFinalState ?: return
-
         val action = pendingFinishAction ?: return
-
         if (isFinishing) return
-
         isFinishing = true
-
         try {
-
-            awaitFinishSession(
-
-                repository = repository,
-
-                finalState = finalState
-            )
-
+            awaitFinishSession(repository, finalState)
+            holder.sessionOpen = false
             pendingFinalState = null
             pendingFinishAction = null
-
-            firebaseMessage = when (action) {
-
-                FinishAction.SUMMARY ->
-                    "Sesi selesai. Posisi akhir berhasil disimpan."
-
-                FinishAction.CANCEL ->
-                    "Simulasi berhasil dibatalkan."
+            syncOk = true
+            syncMessage = when (action) {
+                FinishAction.SUMMARY -> "Sesi selesai. Posisi akhir berhasil disimpan."
+                FinishAction.CANCEL -> "Simulasi berhasil dibatalkan."
             }
-
             when (action) {
-
-                FinishAction.SUMMARY -> {
-
-                    // Ringkasan hanya dibuka setelah Firebase
-                    // berhasil menyimpan posisi akhir.
-
-                    onSimulationFinished(
-                        createSummary(finalState)
-                    )
-                }
-
-                FinishAction.CANCEL -> {
-
-                    // Simulasi dibatalkan, tidak masuk riwayat.
-
-                    onBack()
-                }
+                FinishAction.SUMMARY -> onSimulationFinished(createSummary(finalState))
+                FinishAction.CANCEL -> onBack()
             }
-
         } catch (error: Exception) {
-
-            firebaseMessage =
-                "Gagal menyimpan status akhir: " +
-                        (
-                                error.localizedMessage
-                                    ?: "Kesalahan Firebase"
-                                )
-
-            // pendingFinalState tidak dikosongkan.
-            // Pengguna dapat mencoba menyimpan kembali.
-
+            syncOk = false
+            syncMessage = "Gagal menyimpan status akhir: " +
+                    (error.localizedMessage ?: "Kesalahan Firebase") +
+                    ". Data tetap aman; coba simpan lagi."
         } finally {
-
             isFinishing = false
         }
     }
 
-    // =================================================
-    // MEMINTA PENYELESAIAN SIMULASI
-    // =================================================
-
-    fun requestFinish(
-        finalState: VirtualGpsState,
-        action: FinishAction
-    ) {
-
-        if (
-            isFinishing ||
-            pendingFinalState != null
-        ) {
-            return
-        }
-
+    fun requestFinish(finalState: VirtualGpsState, action: FinishAction) {
+        if (isFinishing || pendingFinalState != null) return
         pendingFinalState = finalState
-
         pendingFinishAction = action
-
-        // Menghentikan loop GPS sebelum menyimpan final state.
-
         isRunning = false
-
-        scope.launch {
-            persistPendingFinish()
-        }
+        scope.launch { persistPendingFinish() }
     }
 
-    // =================================================
-    // LOOP PERGERAKAN GPS DAN FIREBASE
-    // =================================================
+    // ---------------- LANGKAH WAKTU ----------------
+    fun step(): VirtualGpsState? {
+        val sim = simulator ?: return null
+        val tr = tracker ?: return null
+        holder.clock.advance(SystemClock.elapsedRealtime(), sim.arrivalMovingMillis)
+        val state = sim.positionAt(
+            movingMillis = holder.clock.movingMs,
+            waitingMillis = holder.clock.waitingMs,
+            isWaiting = holder.clock.isWaiting
+        )
+        gpsState = state
+        holder.lastState = state
+        emitCheckpoints(tr.advance(state.movingSeconds, state.waitingSeconds))
+        return state
+    }
 
-    LaunchedEffect(
-        isRunning,
-        simulator,
-        intervalMillis
-    ) {
-
-        if (isRunning && simulator != null) {
-
-            val startTime = simulationStartedAt
-                ?: SystemClock.elapsedRealtime()
-
-            while (true) {
-
-                delay(intervalMillis)
-
-                val elapsedMillis =
-                    SystemClock.elapsedRealtime() - startTime
-
-                val newState = simulator.positionAt(
-                    elapsedMillis
-                )
-
-                gpsState = newState
-
-                // =====================================
-                // AMBULANS SUDAH TIBA
-                // =====================================
-
-                if (newState.status == "ARRIVED") {
-
-                    firebaseMessage =
-                        "Ambulans tiba. Menyimpan posisi akhir..."
-
-                    requestFinish(
-                        finalState = newState,
-                        action = FinishAction.SUMMARY
-                    )
-
-                    break
-                }
-
-                // =====================================
-                // KIRIM POSISI TERBARU KE FIREBASE
-                // =====================================
-
-                try {
-
-                    awaitUpdatePosition(
-
-                        repository = repository,
-
-                        state = newState,
-
-                        trafficLightId =
-                            setup.trafficLight
-                    )
-
-                    firebaseMessage =
-                        "Terhubung: posisi berhasil diperbarui ke Firebase."
-
-                } catch (error: Exception) {
-
-                    firebaseMessage =
-                        "Gagal mengirim posisi: " +
-                                (
-                                        error.localizedMessage
-                                            ?: "Kesalahan Firebase"
-                                        )
-
-                    // Simulasi lokal tetap berjalan.
-                    // Update akan dicoba pada interval berikutnya.
-                }
+    fun pushPosition(state: VirtualGpsState) {
+        if (holder.positionInFlight) return
+        holder.positionInFlight = true
+        repository.updatePosition(state, setup.trafficLight, identity) { success, error ->
+            holder.positionInFlight = false
+            syncOk = success
+            syncMessage = if (success) {
+                "Terhubung: posisi berhasil diperbarui ke Firebase."
+            } else {
+                "Gagal mengirim posisi: ${error ?: "Kesalahan Firebase"}"
             }
         }
     }
 
-    // =================================================
-    // FUNGSI MULAI SIMULASI
-    // =================================================
+    // ---------------- LOOP SIMULASI ----------------
+    LaunchedEffect(isRunning, simulator) {
+        if (!isRunning || simulator == null) return@LaunchedEffect
 
-    fun startSimulation() {
+        holder.clock.lastRealtime = SystemClock.elapsedRealtime()
+        var lastPush = SystemClock.elapsedRealtime()
+        var lastRetry = lastPush
 
-        if (
-            simulator == null ||
-            isStarting ||
-            isRunning ||
-            isFinishing ||
-            pendingFinalState != null
-        ) {
-            return
+        while (true) {
+            delay(TICK_MILLIS)
+            val state = step() ?: break
+
+            if (state.status == "ARRIVED") {
+                syncMessage = "Ambulans tiba. Menyimpan posisi akhir..."
+                requestFinish(state, FinishAction.SUMMARY)
+                break
+            }
+
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastPush >= intervalMillis) {
+                lastPush = now
+                pushPosition(state)
+            }
+            if (now - lastRetry >= RETRY_INTERVAL_MILLIS) {
+                lastRetry = now
+                retryFailedCheckpoints()
+            }
         }
+    }
 
+    // Sesi tidak boleh tetap "aktif" bila layar ditutup di tengah jalan.
+    DisposableEffect(simulator) {
+        onDispose {
+            val last = holder.lastState
+            if (holder.sessionOpen && last != null) {
+                holder.sessionOpen = false
+                repository.finishSession(last.copy(status = "CANCELLED")) { _, _ -> }
+            }
+        }
+    }
+
+    // ---------------- AKSI ----------------
+    fun beginSession() {
+        val sim = simulator ?: return
         scope.launch {
-
             isStarting = true
-
-            firebaseMessage =
-                "Menyimpan sesi awal ke Firebase..."
-
+            syncOk = null
+            syncMessage = "Menyimpan sesi awal ke Firebase..."
             try {
-
-                val initialState = simulator.positionAt(0L)
-
-                val controllerGroup =
-                    config.trafficLights[
-                        setup.trafficLight
-                    ]?.group
-                        ?: throw IllegalStateException(
-                            "Kelompok traffic light tidak ditemukan."
-                        )
-
+                val initial = sim.positionAt(0L)
                 awaitStartSession(
-
-                    repository = repository,
-
-                    setup = setup,
-
-                    controllerGroup = controllerGroup,
-
-                    initialState = initialState
+                    repository, setup, identity, sim.idealDurationSeconds, initial
                 )
-
-                gpsState = initialState
-
-                simulationStartedAt =
-                    SystemClock.elapsedRealtime()
-
+                holder.clock.apply {
+                    movingMs = 0L; waitingMs = 0L; isWaiting = false
+                    lastRealtime = SystemClock.elapsedRealtime()
+                }
+                holder.sessionOpen = true
+                holder.lastState = initial
+                gpsState = initial
                 hasStarted = true
-
-                firebaseMessage =
-                    "Terhubung: sesi awal berhasil disimpan."
-
+                syncOk = true
+                syncMessage = "Terhubung: sesi awal berhasil disimpan."
                 isRunning = true
-
             } catch (error: Exception) {
-
-                firebaseMessage =
-                    "Gagal memulai simulasi: " +
-                            (
-                                    error.localizedMessage
-                                        ?: "Kesalahan Firebase"
-                                    )
-
+                syncOk = false
+                syncMessage = "Gagal memulai simulasi: " +
+                        (error.localizedMessage ?: "Kesalahan Firebase")
             } finally {
-
                 isStarting = false
             }
         }
     }
 
-    // =================================================
-    // FUNGSI SELESAIKAN SIMULASI MANUAL
-    // =================================================
+    fun startSimulation() {
+        if (simulator == null || isStarting || isRunning ||
+            isFinishing || pendingFinalState != null
+        ) return
+        isStarting = true
+        syncMessage = "Memeriksa sesi sebelumnya..."
+        repository.readSessionStatus { status, error ->
+            isStarting = false
+            when {
+                error != null -> {
+                    syncOk = false
+                    syncMessage = "Tidak dapat memeriksa sesi sebelumnya: $error"
+                }
+                status == "running" -> showReplaceDialog = true
+                else -> beginSession()
+            }
+        }
+    }
+
+    fun toggleWaiting() {
+        if (!isRunning || isFinishing) return
+        // Catat waktu sampai detik ini SEBELUM berpindah mode.
+        step()
+        holder.clock.isWaiting = !holder.clock.isWaiting
+        isWaiting = holder.clock.isWaiting
+        val sim = simulator ?: return
+        val state = sim.positionAt(
+            holder.clock.movingMs, holder.clock.waitingMs, holder.clock.isWaiting
+        )
+        gpsState = state
+        holder.lastState = state
+        pushPosition(state)
+    }
 
     fun finishSimulationManually() {
-
-        if (
-            simulator == null ||
-            !isRunning ||
-            isFinishing
-        ) {
-            return
-        }
-
-        val startTime = simulationStartedAt
-            ?: SystemClock.elapsedRealtime()
-
-        val elapsedMillis = (
-                SystemClock.elapsedRealtime() - startTime
-                ).coerceAtLeast(0L)
-
-        val finalState = simulator
-            .positionAt(elapsedMillis)
-            .let { state ->
-
-                if (state.status == "ARRIVED") {
-                    state
-                } else {
-                    state.copy(status = "FINISHED")
-                }
-            }
-
+        if (simulator == null || !isRunning || isFinishing) return
+        val state = step() ?: return
+        val finalState = if (state.status == "ARRIVED") state
+        else state.copy(status = "FINISHED", speedMetersPerSecond = 0.0)
         gpsState = finalState
-
-        requestFinish(
-            finalState = finalState,
-            action = FinishAction.SUMMARY
-        )
+        requestFinish(finalState, FinishAction.SUMMARY)
     }
-
-    // =================================================
-    // FUNGSI BATALKAN SIMULASI
-    // =================================================
 
     fun cancelSimulation() {
+        if (simulator == null || !isRunning || isFinishing) return
+        val state = step() ?: return
+        val cancelled = state.copy(status = "CANCELLED", speedMetersPerSecond = 0.0)
+        gpsState = cancelled
+        requestFinish(cancelled, FinishAction.CANCEL)
+    }
 
-        if (
-            simulator == null ||
-            !isRunning ||
-            isFinishing
-        ) {
-            return
-        }
+    BackHandler(enabled = isRunning || isStarting || isFinishing) {
+        if (isRunning) showCancelDialog = true
+    }
 
-        val startTime = simulationStartedAt
-            ?: SystemClock.elapsedRealtime()
-
-        val elapsedMillis = (
-                SystemClock.elapsedRealtime() - startTime
-                ).coerceAtLeast(0L)
-
-        val cancelledState = simulator
-            .positionAt(elapsedMillis)
-            .copy(status = "CANCELLED")
-
-        gpsState = cancelledState
-
-        requestFinish(
-            finalState = cancelledState,
-            action = FinishAction.CANCEL
+    // =====================================================
+    // DIALOG
+    // =====================================================
+    if (showReplaceDialog) {
+        AlertDialog(
+            onDismissRequest = { showReplaceDialog = false },
+            title = { Text("Ganti sesi aktif?") },
+            text = {
+                Text(
+                    "Akun ini masih memiliki sesi berstatus berjalan. " +
+                            "Memulai sesi baru akan menggantikannya dan menghapus " +
+                            "checkpoint sesi lama."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showReplaceDialog = false
+                    beginSession()
+                }) { Text("Ganti sesi", color = AppColors.RedDark) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReplaceDialog = false }) { Text("Batal") }
+            }
         )
     }
 
-    // =================================================
+    if (showCancelDialog) {
+        AlertDialog(
+            onDismissRequest = { showCancelDialog = false },
+            title = { Text("Batalkan simulasi?") },
+            text = { Text("Simulasi yang sedang berjalan akan ditutup dengan status dibatalkan.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showCancelDialog = false
+                    cancelSimulation()
+                }) { Text("Batalkan", color = AppColors.RedDark) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCancelDialog = false }) { Text("Lanjutkan") }
+            }
+        )
+    }
+
+    // =====================================================
     // TAMPILAN
-    // =================================================
-
-    Scaffold(
-        containerColor = BackgroundLight
-    ) { innerPadding ->
-
+    // =====================================================
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(AppColors.Background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
         Column(
-
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(
-                    horizontal = 20.dp,
-                    vertical = 20.dp
-                ),
-
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-
-            // =========================================
             // HEADER
-            // =========================================
-
+            val canGoBack = !isRunning && !isStarting && !isFinishing &&
+                    pendingFinalState == null
             Row(
-
-                modifier = Modifier.fillMaxWidth(),
-
+                modifier = Modifier.fillMaxWidth().height(56.dp),
                 verticalAlignment = Alignment.CenterVertically,
-
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
-
             ) {
-
-                Button(
-
-                    onClick = onBack,
-
-                    enabled = !isRunning &&
-                            !isStarting &&
-                            !isFinishing &&
-                            pendingFinalState == null,
-
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        contentColor = TextPrimary,
-                        disabledContainerColor = BorderLight
-                    )
-
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                        .border(1.dp, AppColors.Border, CircleShape)
+                        .clickable(enabled = canGoBack, onClick = onBack),
+                    contentAlignment = Alignment.Center
                 ) {
-
-                    Text("Kembali")
-                }
-
-                Column {
-
-                    Text(
-                        text = "Simulasi Ambulans",
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Kembali",
+                        tint = if (canGoBack) AppColors.TextPrimary else AppColors.Border
                     )
-
+                }
+                Column {
                     Text(
-                        text = "Virtual GPS Rawamangun",
+                        "Simulasi Ambulans",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = AppColors.TextPrimary
+                    )
+                    Text(
+                        account.ambulanceName,
                         fontSize = 13.sp,
-                        color = TextSecondary
+                        fontWeight = FontWeight.Medium,
+                        color = AppColors.TextSecondary
                     )
                 }
             }
 
-            // =========================================
-            // SIMULATOR ERROR
-            // =========================================
-
             if (simulator == null) {
-
-                Surface(
-
-                    modifier = Modifier.fillMaxWidth(),
-
-                    shape = RoundedCornerShape(20.dp),
-
-                    color = Color.White
-
-                ) {
-
-                    Column(
-                        modifier = Modifier.padding(20.dp)
-                    ) {
-
-                        Text(
-                            text = "Simulasi tidak dapat dibuat",
-                            fontWeight = FontWeight.Bold,
-                            color = RedPrimary
-                        )
-
-                        Spacer(
-                            modifier = Modifier.height(8.dp)
-                        )
-
-                        Text(
-                            text = simulatorResult.exceptionOrNull()
-                                ?.localizedMessage
-                                ?: "Periksa konfigurasi Firebase."
-                        )
-                    }
-                }
-
-            } else {
-
-                val current = gpsState
-                    ?: simulator.positionAt(0L)
-
-                val remainingSeconds = (
-                        setup.durationSeconds -
-                                current.elapsedSeconds
-                        ).coerceAtLeast(0.0)
-
-                // =====================================
-                // INFORMASI TUJUAN
-                // =====================================
-
-                Surface(
-
-                    modifier = Modifier.fillMaxWidth(),
-
-                    shape = RoundedCornerShape(22.dp),
-
-                    color = Color.White
-
-                ) {
-
-                    Column(
-
-                        modifier = Modifier.padding(20.dp),
-
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-
-                    ) {
-
-                        Text(
-                            text = "Tujuan ambulans",
-                            color = TextSecondary
-                        )
-
-                        Text(
-                            text = setup.trafficLight,
-                            fontSize = 34.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = RedPrimary
-                        )
-
-                        Text(
-                            text = "Kelompok ${setup.trafficGroup}",
-                            color = TextSecondary
-                        )
-
-                        Text(
-                            text = "Arah pendekatan: " +
-                                    (
-                                            config.trafficLights[
-                                                setup.trafficLight
-                                            ]?.approach ?: "Tidak tersedia"
-                                            ),
-                            color = TextPrimary
-                        )
-                    }
-                }
-
-                // =====================================
-                // STATUS DAN PROGRESS
-                // =====================================
-
-                Surface(
-
-                    modifier = Modifier.fillMaxWidth(),
-
-                    shape = RoundedCornerShape(22.dp),
-
-                    color = Color.White
-
-                ) {
-
-                    Column(
-
-                        modifier = Modifier.padding(20.dp),
-
-                        verticalArrangement = Arrangement.spacedBy(14.dp)
-
-                    ) {
-
-                        Text(
-                            text = "Status ambulans",
-                            color = TextSecondary,
-                            fontSize = 14.sp
-                        )
-
-                        Text(
-
-                            text = when {
-
-                                current.status == "ARRIVED" ->
-                                    "TIBA DI TUJUAN"
-
-                                current.status == "CANCELLED" ->
-                                    "DIBATALKAN"
-
-                                current.status == "FINISHED" ->
-                                    "SELESAI MANUAL"
-
-                                isRunning ->
-                                    "AMBULANS BERGERAK"
-
-                                hasStarted ->
-                                    "SIMULASI DIHENTIKAN"
-
-                                else ->
-                                    "SIAP DIMULAI"
-                            },
-
-                            fontSize = 22.sp,
-
-                            fontWeight = FontWeight.ExtraBold,
-
-                            color = if (current.status == "ARRIVED") {
-                                SuccessGreen
-                            } else {
-                                RedPrimary
-                            }
-                        )
-
-                        GpsProgressBar(
-                            progress = current.progress.toFloat()
-                        )
-
-                        Row(
-
-                            modifier = Modifier.fillMaxWidth(),
-
-                            horizontalArrangement = Arrangement.SpaceBetween
-
-                        ) {
-
-                            Text(
-                                text = "${(current.progress * 100).toInt()}%",
-                                fontWeight = FontWeight.Bold
-                            )
-
-                            Text(
-                                text =
-                                    "${current.elapsedSeconds.toInt()} / " +
-                                            "${setup.durationSeconds} detik",
-                                color = TextSecondary
-                            )
-                        }
-
-                        CoordinateRow(
-                            label = "Sisa waktu target",
-                            value = "${remainingSeconds.toInt()} detik"
-                        )
-                    }
-                }
-
-                // =====================================
-                // DATA GPS
-                // =====================================
-
-                Surface(
-
-                    modifier = Modifier.fillMaxWidth(),
-
-                    shape = RoundedCornerShape(22.dp),
-
-                    color = Color.White
-
-                ) {
-
-                    Column(
-
-                        modifier = Modifier.padding(20.dp),
-
-                        verticalArrangement = Arrangement.spacedBy(15.dp)
-
-                    ) {
-
-                        Text(
-                            text = "Koordinat GPS virtual",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 17.sp
-                        )
-
-                        CoordinateRow(
-                            label = "Latitude",
-                            value = formatCoordinate(current.latitude)
-                        )
-
-                        CoordinateRow(
-                            label = "Longitude",
-                            value = formatCoordinate(current.longitude)
-                        )
-
-                        CoordinateRow(
-                            label = "Jarak ditempuh",
-                            value = "${current.distanceTravelledMeters.formatOneDecimal()} m"
-                        )
-
-                        CoordinateRow(
-                            label = "Sisa jarak ke tujuan",
-                            value = "${current.distanceRemainingMeters.formatOneDecimal()} m"
-                        )
-
-                        CoordinateRow(
-                            label = "Kecepatan virtual",
-                            value = "${current.speedMetersPerSecond.formatOneDecimal()} m/dtk"
-                        )
-                    }
-                }
-
-                // =====================================
-                // PENGATURAN
-                // =====================================
-
-                Surface(
-
-                    modifier = Modifier.fillMaxWidth(),
-
-                    shape = RoundedCornerShape(22.dp),
-
-                    color = Color.White
-
-                ) {
-
-                    Column(
-
-                        modifier = Modifier.padding(20.dp),
-
-                        verticalArrangement = Arrangement.spacedBy(9.dp)
-
-                    ) {
-
-                        Text(
-                            text = "Pengaturan simulasi",
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        CoordinateRow(
-                            "Jarak awal",
-                            "${setup.initialDistance} m"
-                        )
-
-                        CoordinateRow(
-                            "Durasi target",
-                            "${setup.durationSeconds} detik"
-                        )
-
-                        CoordinateRow(
-                            "Interval update",
-                            "${setup.markerIntervalSeconds} detik"
-                        )
-                    }
-                }
-
-                // =====================================
-                // STATUS FIREBASE
-                // =====================================
-
-                Surface(
-
-                    modifier = Modifier.fillMaxWidth(),
-
-                    shape = RoundedCornerShape(18.dp),
-
-                    color = Color.White
-
-                ) {
-
+                DesignCard {
                     Text(
+                        "Simulasi tidak dapat dibuat",
+                        fontWeight = FontWeight.Bold,
+                        color = AppColors.RedFg
+                    )
+                    Text(
+                        simulatorResult.exceptionOrNull()?.localizedMessage
+                            ?: "Periksa konfigurasi Firebase.",
+                        color = AppColors.TextPrimary
+                    )
+                }
+            } else {
+                val current = gpsState ?: simulator.positionAt(0L)
 
-                        text = firebaseMessage,
+                // HERO: TUJUAN + IDENTITAS SESI
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(AppColors.Red)
+                        .padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("Tujuan ambulans", color = Color.White.copy(alpha = 0.85f), fontSize = 13.sp)
+                    Text(
+                        setup.trafficLight,
+                        color = Color.White,
+                        fontSize = 38.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Text(
+                        "Kelompok ${setup.trafficGroup} · datang dari $directionLabel",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(top = 6.dp)
+                    ) {
+                        StatusChip(
+                            setup.patientType.label,
+                            if (setup.patientType == PatientType.EMERGENCY)
+                                ChipTone.NEUTRAL else ChipTone.BLUE
+                        )
+                        StatusChip(account.ambulanceName, ChipTone.NEUTRAL)
+                    }
+                }
 
-                        modifier = Modifier.padding(16.dp),
+                // STATUS
+                val (statusText, statusTone) = when {
+                    current.status == "ARRIVED" -> "TIBA DI TUJUAN" to ChipTone.GREEN
+                    current.status == "CANCELLED" -> "DIBATALKAN" to ChipTone.RED
+                    current.status == "FINISHED" -> "SELESAI MANUAL" to ChipTone.NEUTRAL
+                    isRunning && isWaiting -> "MENUNGGU / BERHENTI" to ChipTone.AMBER
+                    isRunning -> "AMBULANS BERGERAK" to ChipTone.GREEN
+                    hasStarted -> "SIMULASI DIHENTIKAN" to ChipTone.NEUTRAL
+                    else -> "SIAP DIMULAI" to ChipTone.BLUE
+                }
+                DesignCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Status", color = AppColors.TextSecondary, fontSize = 13.sp)
+                        StatusChip(statusText, statusTone)
+                    }
+                    ProgressBar(current.progress.toFloat())
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            "${(current.progress * 100).toInt()}%",
+                            fontWeight = FontWeight.Bold,
+                            color = AppColors.TextPrimary
+                        )
+                        Text(
+                            "${fmt(current.elapsedSeconds, 1)} dtk berjalan",
+                            color = AppColors.TextSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
 
-                        color = if (
-                            firebaseMessage.startsWith("Terhubung") ||
-                            firebaseMessage.startsWith("Sesi selesai") ||
-                            firebaseMessage.startsWith("Simulasi berhasil")
-                        ) {
-                            SuccessGreen
-                        } else {
-                            TextSecondary
-                        },
+                // KECEPATAN DAN WAKTU
+                DesignCard {
+                    Text("Kecepatan & waktu", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    InfoRow(
+                        "Kecepatan target",
+                        "${fmt(AMBULANCE_TARGET_SPEED_KMH, 0)} km/jam",
+                        emphasize = true
+                    )
+                    InfoRow("Kecepatan aktual", "${fmt(current.speedKmh, 1)} km/jam")
+                    InfoRow("Jarak ditempuh", "${fmt(current.distanceTravelledMeters, 1)} m")
+                    InfoRow("Jarak tersisa", "${fmt(current.distanceRemainingMeters, 1)} m")
+                    InfoRow("Waktu berjalan", "${fmt(current.elapsedSeconds, 2)} dtk")
+                    InfoRow("Waktu bergerak", "${fmt(current.movingSeconds, 2)} dtk")
+                    InfoRow("Waktu menunggu", "${fmt(current.waitingSeconds, 2)} dtk")
+                    InfoRow(
+                        "Waktu ideal total",
+                        "${fmt(simulator.idealDurationSeconds, 2)} dtk"
+                    )
+                }
 
+                // KOORDINAT
+                DesignCard {
+                    Text("Koordinat GPS virtual", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    InfoRow("Latitude", fmt(current.latitude, 6))
+                    InfoRow("Longitude", fmt(current.longitude, 6))
+                }
+
+                // CHECKPOINT 5 M
+                val sent = checkpointRows.count { it.status == SendStatus.SENT }
+                val failed = checkpointRows.count { it.status == SendStatus.FAILED }
+                val sending = checkpointRows.count { it.status == SendStatus.SENDING }
+                DesignCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Checkpoint 5 m", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        StatusChip(
+                            "${checkpointRows.size} / ${tracker?.totalCheckpoints ?: 0}",
+                            ChipTone.NEUTRAL
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        StatusChip("Terkirim $sent", ChipTone.GREEN)
+                        if (sending > 0) StatusChip("Mengirim $sending", ChipTone.AMBER)
+                        if (failed > 0) StatusChip("Gagal $failed", ChipTone.RED)
+                    }
+                    Text(
+                        "Ideal ${fmt(IDEAL_CHECKPOINT_SECONDS, 2)} dtk per 5 m pada " +
+                                "${fmt(AMBULANCE_TARGET_SPEED_KMH, 0)} km/jam. " +
+                                "Baris bertanda * melewati periode menunggu.",
+                        color = AppColors.TextSecondary,
                         fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    CheckpointTable(checkpointRows.takeLast(8).reversed())
+                    if (failed > 0) {
+                        SecondaryPillButton(
+                            text = "Kirim ulang $failed checkpoint gagal",
+                            onClick = { retryFailedCheckpoints() }
+                        )
+                    }
+                }
 
+                // SINKRONISASI FIREBASE
+                DesignCard {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Sinkronisasi Firebase", fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        when (syncOk) {
+                            true -> StatusChip("Tersambung", ChipTone.GREEN)
+                            false -> StatusChip("Bermasalah", ChipTone.RED)
+                            null -> StatusChip("Menunggu", ChipTone.NEUTRAL)
+                        }
+                    }
+                    Text(
+                        syncMessage,
+                        color = if (syncOk == false) AppColors.RedFg else AppColors.TextSecondary,
+                        fontSize = 13.sp,
                         lineHeight = 18.sp
                     )
                 }
 
-                // =====================================
-                // TOMBOL SAAT SEDANG BERGERAK
-                // =====================================
-
+                // TOMBOL
                 if (isRunning) {
-
-                    Button(
-
-                        onClick = {
-                            finishSimulationManually()
-                        },
-
-                        enabled = !isFinishing,
-
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(58.dp),
-
-                        shape = CircleShape,
-
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = RedPrimary,
-                            disabledContainerColor = Color.Gray
-                        )
-
-                    ) {
-
-                        Text(
-                            text = if (isFinishing) {
-                                "Menyelesaikan Simulasi..."
-                            } else {
-                                "Selesaikan Simulasi"
-                            },
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
-                    Button(
-
-                        onClick = {
-                            cancelSimulation()
-                        },
-
-                        enabled = !isFinishing,
-
-                        modifier = Modifier.fillMaxWidth(),
-
-                        shape = CircleShape,
-
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = Color.White,
-                            contentColor = TextPrimary,
-                            disabledContainerColor = BorderLight
-                        )
-
-                    ) {
-
-                        Text("Batalkan")
-                    }
-
+                    SecondaryPillButton(
+                        text = if (isWaiting) "Lanjut bergerak" else "Berhenti sementara (menunggu)",
+                        onClick = { toggleWaiting() },
+                        enabled = !isFinishing
+                    )
+                    PrimaryPillButton(
+                        text = if (isFinishing) "Menyelesaikan..." else "Selesaikan Simulasi",
+                        onClick = { finishSimulationManually() },
+                        enabled = !isFinishing
+                    )
+                    SecondaryPillButton(
+                        text = "Batalkan",
+                        onClick = { showCancelDialog = true },
+                        enabled = !isFinishing
+                    )
                 } else if (pendingFinalState != null) {
-
-                    // =================================
-                    // COBA ULANG SIMPAN FINAL STATE
-                    // =================================
-
-                    Button(
-
-                        onClick = {
-                            scope.launch {
-                                persistPendingFinish()
-                            }
-                        },
-
-                        enabled = !isFinishing,
-
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(58.dp),
-
-                        shape = CircleShape,
-
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = RedPrimary
-                        )
-
-                    ) {
-
-                        Text(
-                            text = if (isFinishing) {
-                                "Menyimpan..."
-                            } else {
-                                "Coba Simpan Lagi"
-                            },
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-
+                    PrimaryPillButton(
+                        text = if (isFinishing) "Menyimpan..." else "Coba Simpan Lagi",
+                        onClick = { scope.launch { persistPendingFinish() } },
+                        enabled = !isFinishing
+                    )
                 } else if (!hasStarted) {
-
-                    // =================================
-                    // MULAI SIMULASI
-                    // =================================
-
-                    Button(
-
-                        onClick = {
-                            startSimulation()
-                        },
-
-                        enabled = !isStarting && !isFinishing,
-
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(58.dp),
-
-                        shape = CircleShape,
-
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = RedPrimary,
-                            disabledContainerColor = Color.Gray
-                        )
-
-                    ) {
-
-                        Text(
-                            text = if (isStarting) {
-                                "Menghubungkan Firebase..."
-                            } else {
-                                "Mulai Simulasi"
-                            },
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    PrimaryPillButton(
+                        text = if (isStarting) "Menghubungkan Firebase..." else "Mulai Simulasi",
+                        onClick = { startSimulation() },
+                        enabled = !isStarting && !isFinishing
+                    )
                 }
 
                 Text(
-
-                    text =
-                        "GPS ini merupakan koordinat virtual. " +
-                                "Posisi simulasi dikirim ke Firebase, " +
-                                "bukan GPS fisik HP.",
-
-                    color = TextSecondary,
-
+                    "GPS ini koordinat virtual. Posisi simulasi dikirim ke Firebase, " +
+                            "bukan GPS fisik HP. Kecepatan target tetap 40 km/jam.",
+                    color = AppColors.TextSecondary,
                     fontSize = 11.sp,
-
                     lineHeight = 16.sp
                 )
             }
@@ -1091,218 +753,162 @@ fun AmbulanceSimulationScreen(
     }
 }
 
+// =====================================================
+// KOMPONEN
+// =====================================================
+@Composable
+private fun CheckpointTable(rows: List<CheckpointRow>) {
+    if (rows.isEmpty()) {
+        Text(
+            "Belum ada checkpoint tercatat.",
+            color = AppColors.TextSecondary,
+            fontSize = 13.sp
+        )
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(modifier = Modifier.fillMaxWidth()) {
+            HeaderCell("Jarak", 1.1f)
+            HeaderCell("Gerak (dtk)", 1.2f)
+            HeaderCell("Selisih", 1f)
+            HeaderCell("Kumulatif", 1.2f)
+            HeaderCell("Kirim", 0.8f)
+        }
+        rows.forEach { row ->
+            val cp = row.checkpoint
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (cp.includesWait) AppColors.AmberBg else AppColors.Background)
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Cell("${fmt(cp.distanceEndMeters, 0)} m${if (cp.includesWait) "*" else ""}", 1.1f)
+                Cell(fmt(cp.movingDeltaSeconds, 2), 1.2f)
+                Cell(signed(cp.movingDeviationSeconds), 1f)
+                Cell(fmt(cp.cumulativeSeconds, 2), 1.2f)
+                Cell(
+                    when (row.status) {
+                        SendStatus.SENT -> "✓"
+                        SendStatus.SENDING -> "…"
+                        SendStatus.FAILED -> "!"
+                    },
+                    0.8f,
+                    color = when (row.status) {
+                        SendStatus.SENT -> AppColors.GreenFg
+                        SendStatus.SENDING -> AppColors.AmberFg
+                        SendStatus.FAILED -> AppColors.RedFg
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.HeaderCell(text: String, weight: Float) {
+    Text(
+        text,
+        modifier = Modifier.weight(weight).padding(horizontal = 6.dp),
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = AppColors.TextSecondary
+    )
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.Cell(
+    text: String,
+    weight: Float,
+    color: Color = AppColors.TextPrimary
+) {
+    Text(
+        text,
+        modifier = Modifier.weight(weight),
+        fontSize = 12.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = color
+    )
+}
+
+@Composable
+private fun ProgressBar(progress: Float) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(8.dp)
+            .clip(CircleShape)
+            .background(AppColors.Track)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(progress.coerceIn(0f, 1f))
+                .height(8.dp)
+                .clip(CircleShape)
+                .background(AppColors.Red)
+        )
+    }
+}
+
+private fun fmt(value: Double, decimals: Int): String =
+    String.format(ID_LOCALE, "%.${decimals}f", value)
+
+private fun signed(value: Double): String {
+    val text = String.format(ID_LOCALE, "%.2f", Math.abs(value))
+    return when {
+        value > 0.004 -> "+$text"
+        value < -0.004 -> "-$text"
+        else -> text
+    }
+}
 
 // =====================================================
-// FIREBASE HELPER
+// FIREBASE HELPER (dengan batas waktu agar UI tidak macet saat offline)
 // =====================================================
-
 private suspend fun awaitStartSession(
     repository: AmbulanceSimulationRepository,
     setup: SimulationSetup,
-    controllerGroup: String,
+    identity: SessionIdentity,
+    idealDurationSeconds: Double,
     initialState: VirtualGpsState
 ) {
-
-    suspendCancellableCoroutine<Unit> { continuation ->
-
-        repository.startSession(
-
-            setup = setup,
-
-            controllerGroup = controllerGroup,
-
-            initialState = initialState
-
-        ) { success, error ->
-
-            if (continuation.isActive) {
-
-                if (success) {
-
-                    continuation.resume(Unit)
-
-                } else {
-
-                    continuation.resumeWithException(
-                        IllegalStateException(
-                            error ?: "Gagal menyimpan sesi awal."
-                        )
+    val result = withTimeoutOrNull(FIREBASE_TIMEOUT_MILLIS) {
+        suspendCancellableCoroutine<Unit> { continuation ->
+            repository.startSession(
+                setup, identity, idealDurationSeconds, initialState
+            ) { success, error ->
+                if (continuation.isActive) {
+                    if (success) continuation.resume(Unit)
+                    else continuation.resumeWithException(
+                        IllegalStateException(error ?: "Gagal menyimpan sesi awal.")
                     )
                 }
             }
         }
     }
-}
-
-
-private suspend fun awaitUpdatePosition(
-    repository: AmbulanceSimulationRepository,
-    state: VirtualGpsState,
-    trafficLightId: String
-) {
-
-    suspendCancellableCoroutine<Unit> { continuation ->
-
-        repository.updatePosition(
-
-            state = state,
-
-            trafficLightId = trafficLightId
-
-        ) { success, error ->
-
-            if (continuation.isActive) {
-
-                if (success) {
-
-                    continuation.resume(Unit)
-
-                } else {
-
-                    continuation.resumeWithException(
-                        IllegalStateException(
-                            error ?: "Gagal memperbarui posisi."
-                        )
-                    )
-                }
-            }
-        }
+    if (result == null) {
+        throw IllegalStateException("Koneksi Firebase lambat atau terputus. Coba lagi.")
     }
 }
-
 
 private suspend fun awaitFinishSession(
     repository: AmbulanceSimulationRepository,
     finalState: VirtualGpsState
 ) {
-
-    suspendCancellableCoroutine<Unit> { continuation ->
-
-        repository.finishSession(
-
-            finalState = finalState
-
-        ) { success, error ->
-
-            if (continuation.isActive) {
-
-                if (success) {
-
-                    continuation.resume(Unit)
-
-                } else {
-
-                    continuation.resumeWithException(
-                        IllegalStateException(
-                            error ?: "Gagal menyelesaikan sesi."
-                        )
+    val result = withTimeoutOrNull(FIREBASE_TIMEOUT_MILLIS) {
+        suspendCancellableCoroutine<Unit> { continuation ->
+            repository.finishSession(finalState) { success, error ->
+                if (continuation.isActive) {
+                    if (success) continuation.resume(Unit)
+                    else continuation.resumeWithException(
+                        IllegalStateException(error ?: "Gagal menyelesaikan sesi.")
                     )
                 }
             }
         }
     }
-}
-
-
-// =====================================================
-// PROGRESS BAR
-// =====================================================
-
-@Composable
-private fun GpsProgressBar(
-    progress: Float
-) {
-
-    Canvas(
-
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(10.dp)
-
-    ) {
-
-        drawRoundRect(
-            color = Color(0xFFE5E6E9),
-            cornerRadius = CornerRadius(20f)
-        )
-
-        val safeProgress = progress.coerceIn(0f, 1f)
-
-        if (safeProgress > 0f) {
-
-            drawRoundRect(
-
-                color = RedPrimary,
-
-                size = Size(
-                    width = size.width * safeProgress,
-                    height = size.height
-                ),
-
-                cornerRadius = CornerRadius(20f)
-            )
-        }
+    if (result == null) {
+        throw IllegalStateException("Koneksi Firebase lambat atau terputus.")
     }
-}
-
-
-// =====================================================
-// BARIS KOORDINAT / INFORMASI
-// =====================================================
-
-@Composable
-private fun CoordinateRow(
-    label: String,
-    value: String
-) {
-
-    Row(
-
-        modifier = Modifier.fillMaxWidth(),
-
-        horizontalArrangement = Arrangement.SpaceBetween,
-
-        verticalAlignment = Alignment.CenterVertically
-
-    ) {
-
-        Text(
-            text = label,
-            color = TextSecondary,
-            fontSize = 13.sp
-        )
-
-        Text(
-            text = value,
-            color = TextPrimary,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.Bold
-        )
-    }
-}
-
-
-// =====================================================
-// FORMAT KOORDINAT
-// =====================================================
-
-private fun formatCoordinate(
-    value: Double
-): String {
-
-    return String.format(
-        Locale.US,
-        "%.7f",
-        value
-    )
-}
-
-
-private fun Double.formatOneDecimal(): String {
-
-    return String.format(
-        Locale.US,
-        "%.1f",
-        this
-    )
 }

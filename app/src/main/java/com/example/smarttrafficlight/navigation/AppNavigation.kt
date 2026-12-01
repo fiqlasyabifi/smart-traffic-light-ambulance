@@ -34,6 +34,16 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 
 import com.google.firebase.auth.FirebaseAuth
+import androidx.compose.runtime.rememberCoroutineScope
+import com.example.smarttrafficlight.data.firebase.AmbulanceAccount
+import com.example.smarttrafficlight.data.firebase.AmbulanceSimulationRepository
+import com.example.smarttrafficlight.data.firebase.AuthOutcome
+import com.example.smarttrafficlight.data.firebase.AuthRepository
+import com.example.smarttrafficlight.feature.auth.LoginScreen
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import com.google.firebase.database.ValueEventListener
 
 import com.example.smarttrafficlight.data.firebase.TrafficDashboardStatus
@@ -208,11 +218,25 @@ fun AppNavigation() {
     // STATE FIREBASE AUTHENTICATION
     // =====================================================
 
-    var firebaseAuthenticated by remember {
-        mutableStateOf(
-            FirebaseAuth.getInstance().currentUser != null
-        )
+    // Login email/password akun ambulans (tidak ada lagi login anonim).
+    val authRepository = remember { AuthRepository() }
+    val appScope = rememberCoroutineScope()
+
+    var account by remember {
+        mutableStateOf<AmbulanceAccount?>(null)
     }
+    var authChecking by remember {
+        mutableStateOf(authRepository.currentUser != null)
+    }
+    var loginLoading by remember {
+        mutableStateOf(false)
+    }
+    var loginError by remember {
+        mutableStateOf<String?>(null)
+    }
+
+    val firebaseAuthenticated = account != null
+    val signedInAccount = account
 
     // Konfigurasi kepadatan bersama untuk semua sumber analisis.
     var densityConfig by remember {
@@ -289,9 +313,12 @@ fun AppNavigation() {
     // FIREBASE AUTH DAN MAP CONFIG
     // =====================================================
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(account) {
 
-        val auth = FirebaseAuth.getInstance()
+        // Peta hanya dibaca setelah akun ambulans tervalidasi.
+        if (account == null) {
+            return@LaunchedEffect
+        }
 
         fun readMapConfig() {
 
@@ -354,36 +381,57 @@ fun AppNavigation() {
             )
         }
 
-        if (auth.currentUser != null) {
+        readMapConfig()
+    }
 
-            firebaseAuthenticated = true
+    // =====================================================
+    // PEMULIHAN SESI LOGIN + SESI BERAKHIR
+    // =====================================================
 
-            readMapConfig()
-
+    LaunchedEffect(Unit) {
+        val user = authRepository.currentUser
+        if (user == null) {
+            authChecking = false
         } else {
-
-            auth.signInAnonymously()
-
-                .addOnSuccessListener {
-
-                    firebaseAuthenticated = true
-
-                    readMapConfig()
+            authRepository.loadAccount(user) { outcome ->
+                when (outcome) {
+                    is AuthOutcome.Success -> account = outcome.account
+                    is AuthOutcome.Failure -> loginError = outcome.message
                 }
+                authChecking = false
+            }
+        }
+    }
 
-                .addOnFailureListener { error ->
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            if (firebaseAuth.currentUser == null) {
+                account = null
+                trafficMapConfig = null
+                mapLoading = true
+            }
+        }
+        authRepository.addAuthStateListener(listener)
+        onDispose {
+            authRepository.removeAuthStateListener(listener)
+        }
+    }
 
-                    mapLoading = false
-
-                    mapConfigMessage =
-                        "AUTENTIKASI FIREBASE GAGAL\n\n" +
-                                (
-                                        error.localizedMessage
-                                            ?: "Kesalahan tidak diketahui."
-                                        )
-
-                    showMapConfigDialog = true
+    // Logout: tutup sesi yang masih "running" dulu agar tidak dianggap aktif.
+    val performLogout: () -> Unit = {
+        appScope.launch {
+            withTimeoutOrNull(3000L) {
+                suspendCancellableCoroutine<Unit> { continuation ->
+                    AmbulanceSimulationRepository().cancelIfRunning {
+                        if (continuation.isActive) continuation.resume(Unit)
+                    }
                 }
+            }
+            navController.navigate("home") {
+                popUpTo("home") { inclusive = false }
+                launchSingleTop = true
+            }
+            authRepository.signOut()
         }
     }
 
@@ -394,6 +442,30 @@ fun AppNavigation() {
     if (showSplash) {
 
         SplashScreen()
+
+    } else if (signedInAccount == null) {
+
+        if (authChecking) {
+            SplashScreen()
+        } else {
+            LoginScreen(
+                isLoading = loginLoading,
+                errorMessage = loginError,
+                onLogin = { email, password ->
+                    loginLoading = true
+                    loginError = null
+                    authRepository.signIn(email, password) { outcome ->
+                        loginLoading = false
+                        when (outcome) {
+                            is AuthOutcome.Success ->
+                                account = outcome.account
+                            is AuthOutcome.Failure ->
+                                loginError = outcome.message
+                        }
+                    }
+                }
+            )
+        }
 
     } else {
 
@@ -422,7 +494,9 @@ fun AppNavigation() {
                             launchSingleTop = true
                         }
                     },
-                    uiState = dashboardStatus.toHomeUiState()
+                    uiState = dashboardStatus.toHomeUiState(),
+                    ambulanceName = signedInAccount.ambulanceName,
+                    onLogout = performLogout
                 )
             }
 
@@ -445,6 +519,11 @@ fun AppNavigation() {
             composable("setup") {
 
                 SetupScreen(
+
+                    ambulanceName = signedInAccount.ambulanceName,
+
+                    trafficLights =
+                        trafficMapConfig?.trafficLights.orEmpty(),
 
                     onBack = {
 
@@ -959,6 +1038,8 @@ fun AppNavigation() {
                             config = config,
 
                             setup = simulationSetup,
+
+                            account = signedInAccount,
 
                             summaryContext = summaryContext,
 

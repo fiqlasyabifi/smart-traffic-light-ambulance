@@ -74,7 +74,18 @@ data class SimulationSummaryData(
 
     val actualDurationSeconds: Double,
 
-    val completedAtMillis: Long = System.currentTimeMillis()
+    val completedAtMillis: Long = System.currentTimeMillis(),
+
+    // Data sesi ambulans (default kosong agar riwayat lama tetap valid).
+    val ambulanceName: String = "",
+
+    val patientType: String = "",
+
+    val approachDirection: String = "",
+
+    val waitingSeconds: Double = 0.0,
+
+    val checkpointCount: Int = 0
 )
 
 
@@ -339,6 +350,51 @@ fun SimulationSummaryScreen(
                             "${summary.targetDurationSeconds} dtk " +
                                     "(aktual $actualDuration)"
                     )
+
+                    if (summary.ambulanceName.isNotBlank()) {
+
+                        SummaryDivider()
+
+                        SummaryRow(
+                            label = "Ambulans",
+                            value = summary.ambulanceName
+                        )
+
+                        SummaryDivider()
+
+                        SummaryRow(
+                            label = "Pasien",
+                            value = summary.patientType
+                        )
+
+                        SummaryDivider()
+
+                        SummaryRow(
+                            label = "Arah datang",
+                            value = summary.approachDirection
+                        )
+
+                        SummaryDivider()
+
+                        SummaryRow(
+                            label = "Kecepatan target",
+                            value = "40 km/jam"
+                        )
+
+                        SummaryDivider()
+
+                        SummaryRow(
+                            label = "Waktu menunggu",
+                            value = "${"%.2f".format(java.util.Locale.US, summary.waitingSeconds)} dtk"
+                        )
+
+                        SummaryDivider()
+
+                        SummaryRow(
+                            label = "Checkpoint 5 m",
+                            value = "${summary.checkpointCount} tercatat"
+                        )
+                    }
                 }
             }
 

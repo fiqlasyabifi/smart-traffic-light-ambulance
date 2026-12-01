@@ -50,6 +50,16 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.smarttrafficlight.data.firebase.TrafficLightConfig
+import com.example.smarttrafficlight.data.simulation.AMBULANCE_TARGET_SPEED_KMH
+import com.example.smarttrafficlight.data.simulation.AMBULANCE_TARGET_SPEED_MPS
+import com.example.smarttrafficlight.data.simulation.IDEAL_CHECKPOINT_SECONDS
+import com.example.smarttrafficlight.data.simulation.approachDirectionLabel
+import com.example.smarttrafficlight.ui.design.AppColors
+import com.example.smarttrafficlight.ui.design.ChipTone
+import com.example.smarttrafficlight.ui.design.InfoRow
+import com.example.smarttrafficlight.ui.design.PillSegmented
+import com.example.smarttrafficlight.ui.design.StatusChip
 import com.example.smarttrafficlight.ui.theme.BackgroundLight
 import com.example.smarttrafficlight.ui.theme.BorderLight
 import com.example.smarttrafficlight.ui.theme.PrimaryRed
@@ -60,18 +70,37 @@ import com.example.smarttrafficlight.ui.theme.SurfaceWhite
 import com.example.smarttrafficlight.ui.theme.TextPrimary
 import com.example.smarttrafficlight.ui.theme.TextSecondary
 
+/** Jenis pasien yang dikirim ke Firebase sebagai `patient_type`. */
+enum class PatientType(val firebaseValue: String, val label: String) {
+    EMERGENCY("darurat", "Darurat"),
+    NON_EMERGENCY("non-darurat", "Non-Darurat")
+}
+
 data class SimulationSetup(
     val trafficLight: String = "TL5",
     val trafficGroup: String = "TLB",
     val initialDistance: Int = 150,
-    val durationSeconds: Int = 30,
-    val markerIntervalSeconds: Float = 1f
-)
+    val markerIntervalSeconds: Float = 1f,
+    val patientType: PatientType = PatientType.EMERGENCY
+) {
+    /** Waktu ideal pada kecepatan tetap 40 km/jam (detik, presisi penuh). */
+    val idealDurationSeconds: Double
+        get() = initialDistance / AMBULANCE_TARGET_SPEED_MPS
+
+    /**
+     * Durasi target dalam detik bulat, hanya untuk kompatibilitas
+     * ringkasan/riwayat lama. Durasi BUKAN input: ditentukan oleh jarak.
+     */
+    val durationSeconds: Int
+        get() = Math.round(idealDurationSeconds).toInt()
+}
 
 @Composable
 fun SetupScreen(
     onBack: () -> Unit,
-    onContinue: (SimulationSetup) -> Unit
+    onContinue: (SimulationSetup) -> Unit,
+    ambulanceName: String = "",
+    trafficLights: Map<String, TrafficLightConfig> = emptyMap()
 ) {
     var selectedTrafficLight by remember {
         mutableStateOf("TL5")
@@ -81,8 +110,8 @@ fun SetupScreen(
         mutableStateOf("150")
     }
 
-    var selectedDuration by remember {
-        mutableStateOf(30)
+    var selectedPatient by remember {
+        mutableStateOf(PatientType.EMERGENCY)
     }
 
     var selectedInterval by remember {
@@ -99,6 +128,11 @@ fun SetupScreen(
 
     val isValidDistance = initialDistance != null &&
             initialDistance in 1..10000
+
+    val directionLabel = approachDirectionLabel(
+        trafficLights[selectedTrafficLight]?.approach
+    )
+    val idealSeconds = (initialDistance ?: 0) / AMBULANCE_TARGET_SPEED_MPS
 
     Scaffold(
         containerColor = BackgroundLight,
@@ -120,8 +154,8 @@ fun SetupScreen(
                                 trafficLight = selectedTrafficLight,
                                 trafficGroup = trafficGroup,
                                 initialDistance = initialDistance!!,
-                                durationSeconds = selectedDuration,
-                                markerIntervalSeconds = selectedInterval
+                                markerIntervalSeconds = selectedInterval,
+                                patientType = selectedPatient
                             )
                         )
                     },
@@ -367,26 +401,48 @@ fun SetupScreen(
                             thickness = 1.dp
                         )
 
-                        // DURASI SIMULASI
+                        // JENIS PASIEN
                         Column(
                             verticalArrangement = Arrangement.spacedBy(14.dp)
                         ) {
                             SettingHeading(
                                 icon = "duration",
-                                title = "Durasi simulasi"
+                                title = "Jenis pasien"
                             )
+                            PillSegmented(
+                                options = PatientType.values().map { it to it.label },
+                                selected = selectedPatient,
+                                onSelect = { selectedPatient = it }
+                            )
+                        }
 
-                            SegmentedOptions(
-                                options = listOf(
-                                    15 to "15 dtk",
-                                    30 to "30 dtk",
-                                    45 to "45 dtk",
-                                    60 to "60 dtk"
-                                ),
-                                selectedValue = selectedDuration,
-                                onSelect = {
-                                    selectedDuration = it
-                                }
+                        HorizontalDivider(
+                            color = BorderLight,
+                            thickness = 1.dp
+                        )
+
+                        // KECEPATAN TETAP
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            SettingHeading(
+                                icon = "duration",
+                                title = "Kecepatan tetap"
+                            )
+                            InfoRow(
+                                "Kecepatan target",
+                                "${AMBULANCE_TARGET_SPEED_KMH.toInt()} km/jam",
+                                emphasize = true
+                            )
+                            InfoRow(
+                                "Waktu ideal per 5 m",
+                                "${"%.2f".format(java.util.Locale.US, IDEAL_CHECKPOINT_SECONDS)} dtk"
+                            )
+                            InfoRow(
+                                "Waktu ideal total",
+                                if (isValidDistance)
+                                    "${"%.2f".format(java.util.Locale.US, idealSeconds)} dtk"
+                                else "—"
                             )
                         }
 
@@ -416,6 +472,52 @@ fun SetupScreen(
                                 }
                             )
                         }
+                    }
+                }
+
+                // RINGKASAN SEBELUM MULAI
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(24.dp),
+                    color = SurfaceWhite,
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        BorderLight
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Ringkasan sesi",
+                                color = TextPrimary,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            StatusChip(
+                                text = if (selectedPatient == PatientType.EMERGENCY)
+                                    "Darurat" else "Non-Darurat",
+                                tone = if (selectedPatient == PatientType.EMERGENCY)
+                                    ChipTone.RED else ChipTone.BLUE
+                            )
+                        }
+                        InfoRow("Ambulans", ambulanceName.ifBlank { "—" })
+                        InfoRow("Arah kedatangan", directionLabel)
+                        InfoRow("Lampu tujuan", "$selectedTrafficLight (Kelompok $trafficGroup)")
+                        InfoRow(
+                            "Jarak awal",
+                            if (isValidDistance) "$initialDistance m" else "—"
+                        )
+                        InfoRow(
+                            "Kecepatan",
+                            "${AMBULANCE_TARGET_SPEED_KMH.toInt()} km/jam"
+                        )
                     }
                 }
 

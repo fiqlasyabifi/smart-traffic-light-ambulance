@@ -4,17 +4,17 @@ import androidx.compose.ui.graphics.Color
 
 // Main design palette sampled from the supplied HTML screenshot.
 val PrimaryRed = Color(0xFFD52B3A)
-val PrimaryRedDark = Color(0xFFB51F2B)
-val PrimaryRedLight = Color(0xFFFFECEE)
+val PrimaryRedDark = Color(0xFFA91F2B)
+val PrimaryRedLight = Color(0xFFFCEBED)
 val PrimaryRedChip = Color(0xFFB82030)
 
 val BackgroundLight = Color(0xFFF6F6F7)
 val SurfaceWhite = Color(0xFFFFFFFF)
-val SurfaceSoft = Color(0xFFF2F3F5)
-val BorderLight = Color(0xFFE5E6E9)
+val SurfaceSoft = Color(0xFFF0F1F3)
+val BorderLight = Color(0xFFE7E8EB)
 
-val TextPrimary = Color(0xFF191B1F)
-val TextSecondary = Color(0xFF686D76)
+val TextPrimary = Color(0xFF17191C)
+val TextSecondary = Color(0xFF666A72)
 val TextDisabled = Color(0xFF9CA3AF)
 
 val TrafficRed = Color(0xFFBE2332)

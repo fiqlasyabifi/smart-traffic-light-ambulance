@@ -1,145 +1,207 @@
 package com.example.smarttrafficlight.data.firebase
 
+import com.example.smarttrafficlight.data.simulation.AMBULANCE_TARGET_SPEED_KMH
+import com.example.smarttrafficlight.data.simulation.AMBULANCE_TARGET_SPEED_MPS
+import com.example.smarttrafficlight.data.simulation.CHECKPOINT_INTERVAL_METERS
+import com.example.smarttrafficlight.data.simulation.Checkpoint
 import com.example.smarttrafficlight.data.simulation.VirtualGpsState
+import com.example.smarttrafficlight.data.simulation.round2
 import com.example.smarttrafficlight.feature.setup.SimulationSetup
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
+import com.google.firebase.database.ValueEventListener
+
+/** Data identitas sesi yang ikut tersimpan bersama sesi ambulans. */
+data class SessionIdentity(
+    val account: AmbulanceAccount,
+    val approachDirection: String,
+    val controllerGroup: String
+)
 
 /**
- * Repository untuk menyimpan konfigurasi sesi dan posisi GPS virtual ambulans
- * ke Firebase Realtime Database.
+ * Repository sesi ambulans.
  *
- * Struktur:
- * ambulance/sessions/{uid}/simulation
- * ambulance/sessions/{uid}/live
+ * Struktur (fondasi lama dipertahankan, field baru ditambahkan):
+ *   ambulance/sessions/{uid}/simulation
+ *   ambulance/sessions/{uid}/live
+ *   ambulance/sessions/{uid}/checkpoints/{cp_00001 ...}   (BARU, usulan)
  *
- * Status simulasi dan status GPS dipisahkan:
- * - simulation/status: running, completed, cancelled, finished, failed
- * - live/status: MOVING, ARRIVED, CANCELLED, FINISHED, dan seterusnya
+ * {uid} selalu UID akun Firebase yang sedang login, sehingga tiga akun
+ * ambulans menulis ke tiga sesi yang terpisah.
+ *
+ * Aturan satu sesi aktif per akun: memulai sesi baru MENGGANTIKAN sesi
+ * sebelumnya secara atomik (simulation, live, dan checkpoints lama ditulis
+ * ulang/dihapus dalam satu updateChildren). UI wajib meminta konfirmasi
+ * lewat [readSessionStatus] sebelum menggantikan sesi berstatus "running".
  */
 class AmbulanceSimulationRepository(
     private val database: FirebaseDatabase = FirebaseDatabase.getInstance(),
     private val auth: FirebaseAuth = FirebaseAuth.getInstance()
 ) {
 
-    /** Mendapatkan referensi sesi untuk pengguna yang sedang login. */
-    private fun getSessionReference(): DatabaseReference? {
+    private fun sessionReference(): DatabaseReference? {
         val uid = auth.currentUser?.uid ?: return null
-
-        return database
-            .getReference("ambulance")
-            .child("sessions")
-            .child(uid)
+        return database.getReference("ambulance").child("sessions").child(uid)
     }
 
-    /**
-     * Memulai sesi simulasi dan menyimpan konfigurasi serta posisi awal.
-     * started_at dan live.updated_at menggunakan waktu server Firebase.
-     */
+    /** Membaca status sesi sebelumnya (null = belum ada sesi). */
+    fun readSessionStatus(onResult: (status: String?, error: String?) -> Unit) {
+        val ref = sessionReference()
+        if (ref == null) {
+            onResult(null, "Pengguna belum login.")
+            return
+        }
+        ref.child("simulation").child("status").get()
+            .addOnSuccessListener { onResult(it.getValue(String::class.java), null) }
+            .addOnFailureListener {
+                onResult(null, it.localizedMessage ?: "Gagal membaca sesi.")
+            }
+    }
+
+    /** Memulai sesi: menggantikan sesi lama (atomik) lalu memasang onDisconnect. */
     fun startSession(
         setup: SimulationSetup,
-        controllerGroup: String,
+        identity: SessionIdentity,
+        idealDurationSeconds: Double,
         initialState: VirtualGpsState,
         onComplete: (Boolean, String?) -> Unit
     ) {
-        val sessionReference = getSessionReference()
-
-        if (sessionReference == null) {
+        val ref = sessionReference()
+        if (ref == null) {
             onComplete(false, "Pengguna belum login ke Firebase.")
             return
         }
+        if (auth.currentUser?.uid != identity.account.uid) {
+            onComplete(false, "Akun tidak cocok dengan identitas sesi.")
+            return
+        }
 
-        val simulationData = mapOf<String, Any>(
+        val simulation = mapOf<String, Any>(
+            "ambulance_id" to identity.account.ambulanceId,
+            "ambulance_name" to identity.account.ambulanceName,
+            "role" to identity.account.role,
+            "patient_type" to setup.patientType.firebaseValue,
+            "approach_direction" to identity.approachDirection,
             "target_traffic_light" to setup.trafficLight,
             "display_group" to setup.trafficGroup,
-            "controller_group" to controllerGroup,
+            "controller_group" to identity.controllerGroup,
             "initial_distance_m" to setup.initialDistance,
-            "duration_seconds" to setup.durationSeconds,
-            "update_interval_seconds" to
-                    setup.markerIntervalSeconds.toDouble(),
+            "target_speed_kmh" to AMBULANCE_TARGET_SPEED_KMH,
+            "target_speed_mps" to AMBULANCE_TARGET_SPEED_MPS,
+            "duration_seconds" to idealDurationSeconds,
+            "ideal_duration_seconds" to idealDurationSeconds,
+            "checkpoint_interval_m" to CHECKPOINT_INTERVAL_METERS,
+            "update_interval_seconds" to setup.markerIntervalSeconds.toDouble(),
             "status" to "running",
             "started_at" to ServerValue.TIMESTAMP
         )
 
-        sessionReference
-            .child("simulation")
-            .setValue(simulationData)
+        val updates = HashMap<String, Any?>()
+        updates["simulation"] = simulation
+        updates["live"] = liveData(initialState, setup.trafficLight, identity)
+        updates["checkpoints"] = null // sesi lama diganti: checkpoint lama dihapus
+
+        ref.updateChildren(updates)
             .addOnSuccessListener {
-                sessionReference
-                    .child("live")
-                    .setValue(createLiveData(initialState, setup.trafficLight))
-                    .addOnSuccessListener {
-                        onComplete(true, null)
-                    }
-                    .addOnFailureListener { error ->
-                        onComplete(
-                            false,
-                            error.localizedMessage
-                                ?: "Gagal menyimpan posisi awal ambulans."
-                        )
-                    }
+                armOnDisconnect(ref)
+                onComplete(true, null)
             }
-            .addOnFailureListener { error ->
-                onComplete(
-                    false,
-                    error.localizedMessage
-                        ?: "Gagal menyimpan konfigurasi simulasi."
-                )
+            .addOnFailureListener {
+                onComplete(false, it.localizedMessage ?: "Gagal memulai sesi.")
             }
     }
 
-    /** Memperbarui posisi ambulans secara berkala. */
+    /** Pembaruan posisi berkala (dipanggil tanpa menunggu agar tidak memblokir simulasi). */
     fun updatePosition(
         state: VirtualGpsState,
         trafficLightId: String,
+        identity: SessionIdentity,
         onComplete: (Boolean, String?) -> Unit
     ) {
-        val sessionReference = getSessionReference()
-
-        if (sessionReference == null) {
+        val ref = sessionReference()
+        if (ref == null) {
             onComplete(false, "Pengguna belum login ke Firebase.")
             return
         }
 
-        sessionReference
-            .child("live")
-            .updateChildren(createLiveData(state, trafficLightId))
+        val updates = HashMap<String, Any?>()
+        liveData(state, trafficLightId, identity).forEach { (k, v) ->
+            updates["live/$k"] = v
+        }
+        // Menimpa penanda "failed" dari onDisconnect bila koneksi sempat putus.
+        updates["simulation/status"] = "running"
+
+        ref.updateChildren(updates)
             .addOnSuccessListener {
+                armOnDisconnect(ref)
                 onComplete(true, null)
             }
-            .addOnFailureListener { error ->
-                onComplete(
-                    false,
-                    error.localizedMessage
-                        ?: "Gagal memperbarui posisi ambulans."
-                )
+            .addOnFailureListener {
+                onComplete(false, it.localizedMessage ?: "Gagal memperbarui posisi.")
             }
     }
 
     /**
-     * Menyimpan status akhir sesi.
-     *
-     * Penting: sebelumnya semua status akhir selalu ditulis sebagai
-     * simulation/status = completed. Hal itu membuat backend salah membaca
-     * sesi CANCELLED sebagai AMBULANCE_ARRIVED. Sekarang status simulasi
-     * diturunkan dari finalState.status.
+     * Menulis satu checkpoint. ID deterministik (cp_00007) sehingga retry
+     * hanya menimpa data yang sama dan tidak membuat duplikasi.
      */
+    fun writeCheckpoint(
+        checkpoint: Checkpoint,
+        identity: SessionIdentity,
+        patientType: String,
+        onResult: (Boolean, String?) -> Unit
+    ) {
+        val ref = sessionReference()
+        if (ref == null) {
+            onResult(false, "Pengguna belum login.")
+            return
+        }
+
+        val data = mapOf<String, Any>(
+            "index" to checkpoint.index,
+            "distance_start_m" to checkpoint.distanceStartMeters,
+            "distance_end_m" to checkpoint.distanceEndMeters,
+            "delta_seconds" to checkpoint.deltaSeconds.round2(),
+            "moving_seconds" to checkpoint.movingDeltaSeconds.round2(),
+            "waiting_seconds" to checkpoint.waitingDeltaSeconds.round2(),
+            "cumulative_seconds" to checkpoint.cumulativeSeconds.round2(),
+            "cumulative_moving_seconds" to checkpoint.cumulativeMovingSeconds.round2(),
+            "ideal_delta_seconds" to checkpoint.idealDeltaSeconds.round2(),
+            "moving_deviation_seconds" to checkpoint.movingDeviationSeconds.round2(),
+            "includes_wait" to checkpoint.includesWait,
+            "speed_kmh" to checkpoint.movingSpeedKmh.round2(),
+            "ambulance_id" to identity.account.ambulanceId,
+            "approach_direction" to identity.approachDirection,
+            "patient_type" to patientType,
+            // Waktu server Firebase; waktu relatif memakai jam monotonic perangkat.
+            "recorded_at" to ServerValue.TIMESTAMP
+        )
+
+        ref.child("checkpoints").child(checkpoint.id).setValue(data)
+            .addOnSuccessListener { onResult(true, null) }
+            .addOnFailureListener {
+                onResult(false, it.localizedMessage ?: "Gagal mengirim checkpoint.")
+            }
+    }
+
+    /** Menyimpan status akhir (ARRIVED/CANCELLED/FINISHED/FAILED tidak tertukar). */
     fun finishSession(
         finalState: VirtualGpsState,
         onComplete: (Boolean, String?) -> Unit
     ) {
-        val sessionReference = getSessionReference()
-
-        if (sessionReference == null) {
+        val ref = sessionReference()
+        if (ref == null) {
             onComplete(false, "Pengguna belum login ke Firebase.")
             return
         }
 
-        val normalizedLiveStatus = finalState.status.trim().uppercase()
+        val live = finalState.status.trim().uppercase()
 
-        val simulationStatus = when (normalizedLiveStatus) {
+        val simulationStatus = when (live) {
             "ARRIVED" -> "completed"
             "CANCELLED", "CANCELED" -> "cancelled"
             "FINISHED" -> "finished"
@@ -148,57 +210,110 @@ class AmbulanceSimulationRepository(
             else -> "finished"
         }
 
-        val finalUpdates = mutableMapOf<String, Any>(
+        val updates = mutableMapOf<String, Any>(
             "simulation/status" to simulationStatus,
             "simulation/finished_at" to ServerValue.TIMESTAMP,
-
             "live/latitude" to finalState.latitude,
             "live/longitude" to finalState.longitude,
-            "live/distance_travelled_m" to
-                    finalState.distanceTravelledMeters,
-            "live/distance_remaining_m" to
-                    finalState.distanceRemainingMeters,
+            "live/distance_travelled_m" to finalState.distanceTravelledMeters,
+            "live/distance_remaining_m" to finalState.distanceRemainingMeters,
             "live/elapsed_seconds" to finalState.elapsedSeconds,
+            "live/moving_seconds" to finalState.movingSeconds,
+            "live/waiting_seconds" to finalState.waitingSeconds,
             "live/progress" to finalState.progress,
-            "live/status" to normalizedLiveStatus,
+            "live/speed_mps" to 0.0,
+            "live/speed_kmh" to 0.0,
+            "live/status" to live,
             "live/updated_at" to ServerValue.TIMESTAMP
         )
-
-        // Timestamp khusus pembatalan memudahkan audit di Firebase.
         if (simulationStatus == "cancelled") {
-            finalUpdates["simulation/cancelled_at"] = ServerValue.TIMESTAMP
+            updates["simulation/cancelled_at"] = ServerValue.TIMESTAMP
         }
 
-        sessionReference
-            .updateChildren(finalUpdates)
+        ref.updateChildren(updates)
             .addOnSuccessListener {
+                ref.onDisconnect().cancel() // sesi sudah ditutup dengan benar
                 onComplete(true, null)
             }
-            .addOnFailureListener { error ->
-                onComplete(
-                    false,
-                    error.localizedMessage
-                        ?: "Gagal menyelesaikan sesi simulasi."
-                )
+            .addOnFailureListener {
+                onComplete(false, it.localizedMessage ?: "Gagal menyelesaikan sesi.")
             }
     }
 
-    /** Membentuk data posisi terbaru yang ditulis ke node live. */
-    private fun createLiveData(
-        state: VirtualGpsState,
-        trafficLightId: String
-    ): Map<String, Any> {
-        return mapOf(
-            "target_traffic_light" to trafficLightId,
-            "latitude" to state.latitude,
-            "longitude" to state.longitude,
-            "distance_travelled_m" to state.distanceTravelledMeters,
-            "distance_remaining_m" to state.distanceRemainingMeters,
-            "elapsed_seconds" to state.elapsedSeconds,
-            "progress" to state.progress,
-            "speed_mps" to state.speedMetersPerSecond,
-            "status" to state.status.trim().uppercase(),
-            "updated_at" to ServerValue.TIMESTAMP
-        )
+    /**
+     * Dipakai saat logout: bila sesi masih "running", tutup sebagai cancelled
+     * agar tidak dianggap aktif oleh dashboard/backend.
+     */
+    fun cancelIfRunning(onDone: () -> Unit) {
+        val ref = sessionReference()
+        if (ref == null) {
+            onDone()
+            return
+        }
+        ref.child("simulation").child("status")
+            .addListenerForSingleValueEvent(object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    if (snapshot.getValue(String::class.java) == "running") {
+                        val updates = mapOf<String, Any>(
+                            "simulation/status" to "cancelled",
+                            "simulation/cancelled_at" to ServerValue.TIMESTAMP,
+                            "simulation/finished_at" to ServerValue.TIMESTAMP,
+                            "live/status" to "CANCELLED",
+                            "live/speed_mps" to 0.0,
+                            "live/speed_kmh" to 0.0,
+                            "live/updated_at" to ServerValue.TIMESTAMP
+                        )
+                        ref.updateChildren(updates).addOnCompleteListener {
+                            ref.onDisconnect().cancel()
+                            onDone()
+                        }
+                    } else {
+                        onDone()
+                    }
+                }
+
+                override fun onCancelled(error: DatabaseError) = onDone()
+            })
     }
+
+    /**
+     * Jika aplikasi ditutup paksa / koneksi hilang, server menandai sesi
+     * sebagai failed sehingga tidak dianggap aktif. Dipasang ulang pada
+     * setiap pembaruan karena onDisconnect hanya berlaku sekali.
+     */
+    private fun armOnDisconnect(ref: DatabaseReference) {
+        val updates = mapOf<String, Any>(
+            "simulation/status" to "failed",
+            "simulation/disconnect_reason" to "client_disconnected",
+            "simulation/finished_at" to ServerValue.TIMESTAMP,
+            "live/status" to "FAILED",
+            "live/speed_mps" to 0.0,
+            "live/speed_kmh" to 0.0,
+            "live/updated_at" to ServerValue.TIMESTAMP
+        )
+        ref.onDisconnect().updateChildren(updates)
+    }
+
+    private fun liveData(
+        state: VirtualGpsState,
+        trafficLightId: String,
+        identity: SessionIdentity
+    ): Map<String, Any> = mapOf(
+        "ambulance_id" to identity.account.ambulanceId,
+        "target_traffic_light" to trafficLightId,
+        "latitude" to state.latitude,
+        "longitude" to state.longitude,
+        "distance_travelled_m" to state.distanceTravelledMeters,
+        "distance_remaining_m" to state.distanceRemainingMeters,
+        "elapsed_seconds" to state.elapsedSeconds,
+        "moving_seconds" to state.movingSeconds,
+        "waiting_seconds" to state.waitingSeconds,
+        "progress" to state.progress,
+        // Kecepatan AKTUAL (0 saat menunggu) dan kecepatan TARGET tetap 40 km/jam.
+        "speed_mps" to state.speedMetersPerSecond,
+        "speed_kmh" to state.speedKmh,
+        "target_speed_kmh" to state.targetSpeedKmh,
+        "status" to state.status.trim().uppercase(),
+        "updated_at" to ServerValue.TIMESTAMP
+    )
 }

@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -80,7 +81,9 @@ fun HomeScreen(
     onStartSimulation: () -> Unit,
     onOpenHistory: () -> Unit,
     uiState: HomeUiState = HomeUiState(),
-    onOpenDensitySettings: () -> Unit = {}
+    onOpenDensitySettings: () -> Unit = {},
+    ambulanceName: String = "",
+    onLogout: () -> Unit = {}
 ) {
     Scaffold(
         containerColor = BackgroundLight,
@@ -102,6 +105,13 @@ fun HomeScreen(
             verticalArrangement = Arrangement.spacedBy(22.dp)
         ) {
             HomeHeader()
+
+            if (ambulanceName.isNotBlank()) {
+                AccountBar(
+                    ambulanceName = ambulanceName,
+                    onLogout = onLogout
+                )
+            }
 
             ActivePhaseCard(
                 activeGroup = uiState.activeGroup,
@@ -679,5 +689,50 @@ private fun HistoryOutlineIcon(
             strokeWidth = 2.dp.toPx(),
             cap = StrokeCap.Round
         )
+    }
+}
+
+
+// IDENTITAS AKUN AMBULANS + LOGOUT
+@Composable
+private fun AccountBar(
+    ambulanceName: String,
+    onLogout: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(24.dp),
+        color = SurfaceWhite,
+        border = BorderStroke(1.dp, BorderLight)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column {
+                Text(
+                    text = "Masuk sebagai",
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = ambulanceName,
+                    color = TextPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            TextButton(onClick = onLogout) {
+                Text(
+                    text = "Keluar",
+                    color = PrimaryRedDark,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
     }
 }
